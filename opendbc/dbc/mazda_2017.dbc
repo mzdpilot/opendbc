@@ -720,7 +720,26 @@ BO_ 870 RADAR_TRACK_366: 8 XXX
  SG_ ANG_OBJ : 11|12@0- (0.015625,0) [-32|31.984375] "deg" XXX
  SG_ RELV_OBJ : 31|11@0- (0.0625,0) [-64|63.9375] "m/s" XXX
 
+BO_ 585 CAM_LKAS2: 8 XXX
+ SG_ LKAS_REQUEST : 3|12@0+ (1,-2048) [0|2048] "" XXX
+ SG_ CHKSUM : 19|12@0+ (1,-2048) [0|2048] "" XXX
+ SG_ KEY : 39|32@0+ (1,0) [3294744159|3294744161] "" XXX
+
+BO_ 586 TI_FEEDBACK: 8 XXX
+ SG_ TI_TORQUE_SENSOR : 7|8@0+ (1,-127) [-85|85] "" XXX
+ SG_ CHKSUM : 15|8@0+ (1,-127) [-127|128] "" XXX
+ SG_ VERSION_NUMBER : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ STATE : 31|8@0+ (1,0) [0|3] "" XXX
+ SG_ VIOL : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ ERROR : 47|8@0+ (1,0) [0|255] "" XXX
+ SG_ RAMP_DOWN : 55|8@0+ (1,0) [0|1] "" XXX
+ SG_ SPARE : 63|8@0+ (1,0) [0|255] "" XXX
+
 CM_ SG_ 357 GEAR "13P, 26R, 13N, 24D";
+CM_ SG_ 585 KEY "auth value 3294744160 required by the torque interceptor";
+CM_ SG_ 585 CHKSUM "mirrors LKAS_REQUEST; that is the TI device protocol";
+CM_ SG_ 586 STATE "TI device state: 0 discover, 1 off, 2 driver override, 3 run";
+CM_ SG_ 586 RAMP_DOWN "device ramps torque down; honored by protocol v2+";
 CM_ SG_ 539 CHKSUM "inverted sum of bytes 0-6, excluding the STOPPING bit";
 CM_ SG_ 539 STOPPING "set while stopping to and holding at standstill; not counted in CHKSUM";
 CM_ SG_ 539 RESUME_UNLATCHING "pulses while releasing the standstill hold on resume";
