@@ -13,7 +13,7 @@ from collections.abc import Callable
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.hyundai.values import HyundaiFlags
-from opendbc.car.mazda.values import MazdaSafetyFlags
+from opendbc.car.mazda.values import MazdaFlags, MazdaSafetyFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
@@ -179,10 +179,22 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
 def _initialize_torque_interceptor(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   if CP.brand == 'mazda' and int(params_dict.get("TorqueInterceptorEnabled", 0)) == 1:
-    # The TI splices into the steering torque sensor line and removes the EPS's 45 kph
+    # The TI splices into the torque sensor line and removes the EPS's 45 kph
     # lockout, so the car is controllable and full-speed regardless of the EPS firmware.
     CP.flags |= MazdaSafetyFlags.TORQUE_INTERCEPTOR.value
     CP.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.TORQUE_INTERCEPTOR.value
     CP.minSteerSpeed = 0.0
     CP.steerAtStandstill = True
     CP.dashcamOnly = False
+    if CP.flags & MazdaFlags.GEN2:
+      # TI2 also provides openpilot longitudinal through the ACC frame
+      CP.alphaLongitudinalAvailable = True
+      CP.openpilotLongitudinalControl = True
+      CP.stopAccel = -0.5
+      CP.vEgoStarting = 0.2
+      CP.longitudinalActuatorDelay = 0.35  # gas 0.25 s, brake looks like 0.5 s
+      CP.longitudinalTuning.kpBP = [0., 5., 35.]
+      CP.longitudinalTuning.kpV = [0.0, 0.0, 0.0]
+      CP.longitudinalTuning.kiBP = [0., 35.]
+      CP.longitudinalTuning.kiV = [0.1, 0.1]
+      CP.startingState = True
