@@ -68,12 +68,22 @@ class CarControllerParams:
   ACCEL_WINDDOWN_LIMIT = -10.0 * DT_CTRL  # m/s2 per frame, clips only the p99.9+ steps
 
   def __init__(self, CP):
+    if CP.flags & (MazdaFlags.GEN2 | MazdaFlags.GEN3):
+      # TI2 torque scale, on the EPS_LKAS 16-bit field; the device reports driver
+      # torque in the same units (steeringTorque threshold uses the allowance)
+      self.STEER_MAX = 8000
+      self.STEER_DELTA_UP = 45             # torque increase per refresh
+      self.STEER_DELTA_DOWN = 80           # torque decrease per refresh
+      self.STEER_DRIVER_ALLOWANCE = 1400   # allowed driver torque before start limiting
+      self.STEER_DRIVER_MULTIPLIER = 5     # weight driver torque
+      self.STEER_DRIVER_FACTOR = 1         # from dbc
+      self.STEER_ERROR_MAX = 3500          # max delta between torque cmd and torque motor
     # Gate the higher-authority steering tune on the CX-5 2022+ EPS, not the car model, so the
     # CX-9 that shares this EPS and CX-5-EPS swaps keep it. steer_to_zero sets minSteerSpeed == 0
     # (interface.py / STEER_TO_ZERO_EPS_FW) — the same EPS-present proxy carstate.py gates on.
     # The torque interceptor also forces minSteerSpeed to 0 without changing the EPS, so the
     # stock-path tune stays on the car's own branch there.
-    if CP.minSteerSpeed == 0 and not CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+    elif CP.minSteerSpeed == 0 and not CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
       self.STEER_MAX = 1200        # theoretical max_steer 2047; EPS clips above ceiling per speed
       # 1200 below 32 mph for full low-speed authority and feedforward overshoot.
       # 800 above for smoother highway steering with 22% PID headroom above EPS ceiling (620).
@@ -106,14 +116,22 @@ class MazdaCX5_2022CarSpecs(CarSpecs):
 
 
 class MazdaFlags(IntFlag):
-  # Static flags
+  # Static flags, per platform
   # Gen 1 hardware: same CAN messages and same camera
   GEN1 = 1
+  # 2019+ JTEKT column EPS, TI2 device (mazda_2019/mazda_2023 DBCs)
+  GEN2 = 2
+  GEN3 = 4
 
 
 class MazdaSafetyFlags(IntFlag):
+  # Bits carried in safetyConfigs[0].safetyParam. MoreTore numbers kept where free;
+  # GEN1 moves to 16 because bit 1 is zoompilot's LONG.
   LONG = 1
+  GEN2 = 2
+  GEN3 = 4
   TORQUE_INTERCEPTOR = 8
+  GEN1 = 16
 
 
 class TI_STATE:
@@ -134,6 +152,10 @@ class CAR(Platforms):
     [MazdaCarDocs("Mazda CX-5 2017-21")],
     MazdaCarSpecs(mass=3655 * CV.LB_TO_KG, wheelbase=2.7, steerRatio=15.5)
   )
+  MAZDA_CX8 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda CX-8 2018-23")],
+    MazdaCarSpecs(mass=4314 * CV.LB_TO_KG, wheelbase=2.930, steerRatio=15.5)
+  )
   MAZDA_CX9 = MazdaPlatformConfig(
     [MazdaCarDocs("Mazda CX-9 2016-20")],
     MazdaCarSpecs(mass=4217 * CV.LB_TO_KG, wheelbase=2.93, steerRatio=17.6)
@@ -153,6 +175,36 @@ class CAR(Platforms):
   MAZDA_CX5_2022 = MazdaPlatformConfig(
     [MazdaCarDocs("Mazda CX-5 2022-25")],
     MazdaCX5_2022CarSpecs(mass=3728 * CV.LB_TO_KG, wheelbase=2.698, steerRatio=18.1),  # 15.5 is factory spec; 18.1 from paramsd learner (2.9M samples)
+  )
+  MAZDA_3_2019 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda 3 2019-24")],
+    MazdaCarSpecs(mass=3300 * CV.LB_TO_KG, wheelbase=2.725, steerRatio=15.59),
+    dbc_dict={Bus.pt: 'mazda_2019'},
+    flags=MazdaFlags.GEN2,
+  )
+  MAZDA_CX_30 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda CX-30 2019-24")],
+    MazdaCarSpecs(mass=3375 * CV.LB_TO_KG, wheelbase=2.814, steerRatio=15.5),
+    dbc_dict={Bus.pt: 'mazda_2019'},
+    flags=MazdaFlags.GEN2,
+  )
+  MAZDA_CX_50 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda CX-50 2022-24")],
+    MazdaCarSpecs(mass=3375 * CV.LB_TO_KG, wheelbase=2.814, steerRatio=15.5),
+    dbc_dict={Bus.pt: 'mazda_2019'},
+    flags=MazdaFlags.GEN2,
+  )
+  MAZDA_3_2023 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda 3 2024-26")],
+    MazdaCarSpecs(mass=3300 * CV.LB_TO_KG, wheelbase=2.725, steerRatio=15.59),
+    dbc_dict={Bus.pt: 'mazda_2023'},
+    flags=MazdaFlags.GEN3,
+  )
+  MAZDA_CX_30_2023 = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda CX-30 23-26")],
+    MazdaCarSpecs(mass=3375 * CV.LB_TO_KG, wheelbase=2.814, steerRatio=15.5),
+    dbc_dict={Bus.pt: 'mazda_2023'},
+    flags=MazdaFlags.GEN3,
   )
 
 
@@ -190,7 +242,21 @@ FW_QUERY_CONFIG = FwQueryConfig(
       [StdQueries.MANUFACTURER_SOFTWARE_VERSION_RESPONSE],
       bus=0,
     ),
+    Request(
+      [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.MANUFACTURER_SOFTWARE_VERSION_REQUEST],
+      [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.MANUFACTURER_SOFTWARE_VERSION_RESPONSE],
+      whitelist_ecus=[Ecu.engine],
+    ),
+    Request(
+      [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.MANUFACTURER_SOFTWARE_VERSION_REQUEST],
+      [StdQueries.TESTER_PRESENT_RESPONSE, StdQueries.MANUFACTURER_SOFTWARE_VERSION_RESPONSE],
+      bus=0,
+      whitelist_ecus=[Ecu.eps, Ecu.abs, Ecu.fwdRadar, Ecu.fwdCamera, Ecu.shiftByWire],
+    )
   ],
 )
 
 DBC = CAR.create_dbc_map()
+GEN1 = CAR.with_flags(MazdaFlags.GEN1)
+GEN2 = CAR.with_flags(MazdaFlags.GEN2)
+GEN3 = CAR.with_flags(MazdaFlags.GEN3)
