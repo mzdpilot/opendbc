@@ -7,7 +7,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.longitudinal import (RADAR_ADDR, RadarSessionManager, RadarSessionState, StandstillHold,
                                             create_radar_session_msg)
-from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaSafetyFlags
+from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, MazdaSafetyFlags
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
 
@@ -28,6 +28,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.ti_apply_torque_last = 0
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.brake_counter = 0
+    self.hold_timer_frame = 0
+    self.hold_delay_frame = 0
+    self.resume_timer_frame = 0
     self.stop_and_go = StandstillHold()
     self.long_counter = 0
     self.radar_counter = 0
@@ -52,13 +55,45 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       new_torque = int(round(CC.actuators.torque * steer_max))
       apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
                                                       CS.out.steeringTorque, self.params, steer_max)
-      if (self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR) and CS.ti_lkas_allowed:
+      if (self.CP.flags & MazdaFlags.GEN1) and (self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR) \
+          and CS.ti_lkas_allowed:
         # second torque stream on the TI's own scale, with its own rate state
         ti_new_torque = int(round(CC.actuators.torque * CarControllerParams.TI_STEER_MAX))
         ti_apply_torque = apply_ti_steer_torque_limits(ti_new_torque, self.ti_apply_torque_last,
                                                        CS.out.steeringTorque, self.params)
 
-    if CC.cruiseControl.cancel:
+    gen2_acc_sends = []
+    if (self.CP.flags & MazdaFlags.GEN2) and self.CP.openpilotLongitudinalControl:
+      # TI2 longitudinal: echo the car's ACC frame with our command
+      stock_acc = CS.acc["ACCEL_CMD"]
+      op_acc = (CC.actuators.accel * 200) + 2000
+      CS.acc["ACCEL_CMD"] = op_acc if CC.longActive else stock_acc
+      # report the wire value, the way the stock-path accel_last reporting does
+      self.accel_last = (CS.acc["ACCEL_CMD"] - 2000) / 200 if CC.longActive else 0.
+
+      hold = False
+      resume = False
+      if self.frame % 2 == 0:  # ACC command at 50 Hz
+        # Without this hold/resume logic the car only stops momentarily and creeps
+        # again. The hold lets the electric brake hold the car; the delay avoids the
+        # stock ACC braking too early into the stop.
+        if CS.out.standstill:
+          if not ((self.frame - self.hold_delay_frame) < 50):
+            if ((CC.cruiseControl.resume and CC.actuators.longControlState != LongCtrlState.stopping) or
+                CC.cruiseControl.override or CS.out.gasPressed or
+                (CC.actuators.longControlState == LongCtrlState.starting) or CS.acc.get("RESUME", 0)):
+              self.resume_timer_frame = self.frame
+            else:
+              hold = (self.frame - self.hold_timer_frame) < 600  # 6 s electric brake hold
+        else:
+          self.hold_timer_frame = self.frame
+          self.hold_delay_frame = self.frame
+        resume = (self.frame - self.resume_timer_frame) < 50  # 0.5 s brake release
+        gen2_acc_sends.append(mazdacan.create_acc_cmd(self.packer, CS.acc, hold, resume))
+
+    gen1 = bool(self.CP.flags & MazdaFlags.GEN1)
+
+    if gen1 and CC.cruiseControl.cancel:
       # If brake is pressed, let us wait >70ms before trying to disable crz to avoid
       # a race condition with the stock system, where the second cancel from openpilot
       # will disable the crz 'main on'. crz ctrl msg runs at 50hz. 70ms allows us to
@@ -68,7 +103,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         # Cancel Stock ACC if it's enabled while OP is disengaged
         # Send at a rate of 10hz until we sync with stock ACC state
         can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.CANCEL))
-    else:
+    elif gen1:
       self.brake_counter = 0
       if self.resume_requested(CC, CS) and self.frame % 5 == 0:
         can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
@@ -76,11 +111,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.apply_torque_last = apply_torque
     self.ti_apply_torque_last = ti_apply_torque
 
-    if self.CP.openpilotLongitudinalControl:
+    if gen1 and self.CP.openpilotLongitudinalControl:
       can_sends.extend(self.update_longitudinal(CC, CC_SP, CS))
 
     # send HUD alerts
-    if self.frame % 50 == 0:
+    if gen1 and self.frame % 50 == 0:
       ldw = CC.hudControl.visualAlert == VisualAlert.ldw
       steer_required = CC.hudControl.visualAlert == VisualAlert.steerRequired
       # TODO: find a way to silence audible warnings so we can add more hud alerts
@@ -92,15 +127,17 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                       self.frame, apply_torque, CS.cam_lkas))
     # the TI stream keeps flowing at zero torque when not allowed, so the device
     # always sees a live command source
-    if self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+    if gen1 and self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
       can_sends.append(mazdacan.create_ti_steering_control(self.packer, ti_apply_torque))
+
+    can_sends.extend(gen2_acc_sends)
 
     # Intelligent Cruise Button Management
     # Suppress ICBM CRZ_BTNS spam while cancel/resume are in flight or while the driver is
     # holding the wheel cancel button. Without this guard ICBM's interleaved cancel=0 frames
     # race the driver's cancel=1 frames on the bus and the body ECU drops the cancel intent.
     icbm_suppress = CC.cruiseControl.cancel or CC.cruiseControl.resume or CS.cancel_button == 1
-    if not icbm_suppress:
+    if gen1 and not icbm_suppress:
       can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CC_SP, CS, self.packer, self.frame, self.last_button_frame))
 
     new_actuators = CC.actuators.as_builder()

@@ -2,8 +2,10 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaSafetyFlags, TI_STATE
+from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags, MazdaSafetyFlags, TI_STATE
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
+
+import copy
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -20,6 +22,8 @@ class CarState(CarStateBase, CarStateExt):
 
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["GEAR"]["GEAR"]
+    self.cc_params = CarControllerParams(CP)
+    self._prev_steering_angle = 0.0
 
     self.crz_btns_counter = 0
     self.acc_active_last = False
@@ -60,6 +64,10 @@ class CarState(CarStateBase, CarStateExt):
     return self.stock_radar_silent_frames < STOCK_RADAR_ALIVE_FRAMES
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
+    if self.CP.flags & (MazdaFlags.GEN2 | MazdaFlags.GEN3):
+      ret = self.update_gen2(can_parsers)
+      return ret, structs.CarStateSP()
+
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
     cp_body = can_parsers.get(Bus.body)
@@ -276,8 +284,67 @@ class CarState(CarStateBase, CarStateExt):
 
     return ret, ret_sp
 
+  def update_gen2(self, can_parsers) -> structs.CarState:
+    # GEN2/GEN3: the TI2 relays everything we need. Wheels, gear, gas, and speed come
+    # through the camera-side bus, driver torque from the device on the aux bus.
+    cp = can_parsers[Bus.pt]
+    cp_cam = can_parsers[Bus.cam]
+    cp_body = can_parsers[Bus.body]
+    ret = structs.CarState()
+
+    self.parse_wheel_speeds(ret,
+      cp_cam.vl["WHEEL_SPEEDS"]["FL"],
+      cp_cam.vl["WHEEL_SPEEDS"]["FR"],
+      cp_cam.vl["WHEEL_SPEEDS"]["RL"],
+      cp_cam.vl["WHEEL_SPEEDS"]["RR"],
+    )
+
+    ret.steeringTorque = cp_body.vl["TI_FEEDBACK"]["STEER_TORQUE_SENSOR"]
+    ret.steeringPressed = abs(ret.steeringTorque) > self.cc_params.STEER_DRIVER_ALLOWANCE
+
+    can_gear = int(cp_cam.vl["GEAR"]["GEAR"])
+    ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
+
+    ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(100, cp.vl["BLINK_INFO"]["LEFT_BLINK"] == 1,
+                                                                      cp.vl["BLINK_INFO"]["RIGHT_BLINK"] == 1)
+    ret.gasPressed = cp_cam.vl["ENGINE_DATA"]["PEDAL_GAS"] > 0
+    # the car itself refuses to engage with a door open or belt unlatched
+    ret.seatbeltUnlatched = False
+    ret.doorOpen = False
+    ret.brakePressed = cp.vl["BRAKE_PEDAL"]["BRAKE_PRESSED"] == 1
+    ret.brake = .1
+    ret.steerFaultPermanent = False  # TODO locate signal. Car shows a dash light on fault
+    ret.steerFaultTemporary = False  # TODO locate signal. Car shows a dash light on fault
+
+    unit_conversion = CV.MPH_TO_MS if cp.vl["SYSTEM_SETTINGS"]["IMPERIAL_UNIT"] else CV.KPH_TO_MS
+    ret.standstill = cp_cam.vl["SPEED"]["SPEED"] * unit_conversion < 0.1
+    if self.CP.flags & MazdaFlags.GEN2:
+      ret.cruiseState.speed = cp.vl["CRUZE_STATE"]["CRZ_SPEED"] * unit_conversion
+      ret.cruiseState.enabled = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] >= 2)
+      ret.cruiseState.available = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] != 0)
+    else:
+      ret.cruiseState.speed = cp_body.vl["CRUZE_STATE"]["CRZ_SPEED"] * unit_conversion
+      ret.cruiseState.enabled = (cp_body.vl["CRUZE_STATE"]["CRZ_STATE"] >= 3)
+      ret.cruiseState.available = (cp_body.vl["CRUZE_STATE"]["CRZ_STATE"] >= 2)
+    ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
+    ret.steeringRateDeg = (ret.steeringAngleDeg - self._prev_steering_angle) / DT_CTRL
+    self._prev_steering_angle = ret.steeringAngleDeg
+    ret.cruiseState.standstill = ret.standstill if not self.CP.openpilotLongitudinalControl else False
+
+    self.acc = copy.copy(cp.vl["ACC"])
+
+    return ret
+
   @staticmethod
   def get_can_parsers(CP, CP_SP):
+    if CP.flags & (MazdaFlags.GEN2 | MazdaFlags.GEN3):
+      # everything is read through lazy vl access on the platform DBC; the TI2
+      # feedback frame lives on the aux bus
+      return {
+        Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0),
+        Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+        Bus.body: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 1),
+      }
     pt_messages = []
     if CP.openpilotLongitudinalControl:
       # no liveness check: the stock frame is expected to disappear after the radar

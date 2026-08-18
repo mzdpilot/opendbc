@@ -105,6 +105,15 @@ def create_radar_frames(bus, counter, lead):
 
 def create_steering_control(packer, CP, frame, apply_torque, lkas):
 
+  if CP.flags & (MazdaFlags.GEN2 | MazdaFlags.GEN3):
+    # TI2 drives the EPS directly through the aux bus; the DBC hook stamps
+    # COUNTER and CHECKSUM
+    values = {
+      "LKAS_REQUEST": apply_torque,
+      "STEER_FEEL": 10000,
+    }
+    return packer.make_can_msg("EPS_LKAS", 1, values)
+
   tmp = apply_torque + 2048
 
   lo = tmp & 0xFF
@@ -173,6 +182,27 @@ def create_ti_steering_control(packer, ti_apply_torque):
     "KEY": 3294744160,
   }
   return packer.make_can_msg("CAM_LKAS2", 1, values)
+
+
+def mazda2019_checksum(address: int, sig, d: bytearray) -> int:
+  # TI2 buses: seed by address, additive sum over the first seven bytes
+  checksum = 0
+  if address == 0x220:
+    checksum = 0x2a
+  if address == 0x249:
+    checksum = 0x53
+  for i in range(7):
+    checksum += d[i]
+  return checksum % 256
+
+
+def create_acc_cmd(packer, values, hold, resume):
+  # GEN2: echo the car's own ACC frame with our command; HOLD/RESUME bits only while
+  # the car has ACC enabled. The DBC hook stamps CHECKSUM.
+  if values["ACC_ENABLED"]:
+    values["HOLD"] = hold
+    values["RESUME"] = resume
+  return packer.make_can_msg("ACC", 2, values)
 
 
 def create_alert_command(packer, cam_msg: dict, ldw: bool, steer_required: bool):

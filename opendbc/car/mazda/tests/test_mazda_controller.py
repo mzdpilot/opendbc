@@ -801,3 +801,90 @@ class TestTorqueInterceptor:
     # and the rate limiter steps down from 600 by DELTA_DOWN
     assert apply_ti_steer_torque_limits(600, 600, -20., CarControllerParams) == \
       600 - CarControllerParams.TI_STEER_DELTA_DOWN
+
+
+class TestTorqueInterceptor2:
+  """TI2: EPS_LKAS steering to the device, ACC echo to the camera-side bus."""
+
+  @pytest.fixture
+  def gen2_controller(self):
+    CP = CarInterface.get_params(CAR.MAZDA_3_2019, {0: {}, 1: {}, 2: {}}, [], alpha_long=False,
+                                 is_release=False, docs=False)
+    # what the fingerprint-time hook sets when the toggle is on
+    CP.flags |= MazdaSafetyFlags.TORQUE_INTERCEPTOR.value
+    CP.openpilotLongitudinalControl = True
+    CP_SP = CarInterface.get_params_sp(CP, CAR.MAZDA_3_2019, {0: {}, 1: {}, 2: {}}, [], False, False, False)
+    return CarController({Bus.pt: "mazda_2019"}, CP, CP_SP)
+
+  @staticmethod
+  def _cc(torque=0.3, accel=0.5, long_active=True, standstill=False, resume=False, state=None):
+    CC = structs.CarControl.new_message()
+    CC.enabled = long_active
+    CC.latActive = True
+    CC.longActive = long_active
+    CC.actuators.torque = torque
+    CC.actuators.accel = accel
+    CC.actuators.longControlState = state or structs.CarControl.Actuators.LongControlState.pid
+    CC.cruiseControl.cancel = False
+    CC.cruiseControl.resume = resume
+    CC.cruiseControl.override = False
+    CC.hudControl.visualAlert = 0
+    CC = CC.as_reader()
+    cc_sp = SimpleNamespace(intelligentCruiseButtonManagement=False, stockEcuHandBack=False,
+                            leadOne=SimpleNamespace(dRel=12.0, vRel=0.0))
+    cs = SimpleNamespace(
+      out=SimpleNamespace(vEgoRaw=20.0, steeringTorque=0.0, standstill=standstill, gasPressed=False,
+                          brakePressed=False, cruiseState=SimpleNamespace(available=True, enabled=True)),
+      cam_lkas={"BIT_1": 0, "ERR_BIT_1": 0, "ERR_BIT_2": 0},
+      cam_laneinfo={},
+      lkas_allowed_speed=True, ti_lkas_allowed=False,
+      crz_btns_counter=0, cancel_button=0, resume_button=0,
+      distance_button=0, accel_button=0, decel_button=0, main_button=0,
+      brake_hold=False, stock_radar_alive=False, fsc_settled=True,
+      acc={"ACCEL_CMD": 2000, "ACC_ENABLED": 1, "RESUME": 0},
+    )
+    return CC, cc_sp, cs
+
+  @staticmethod
+  def _decode(dbc, name, addr, dat, bus=0):
+    cp = CANParser(dbc, [(name, float("nan"))], bus)
+    cp.update([(bus, [(addr, dat, bus)])])
+    return cp.vl[name]
+
+  def test_gen2_steering_on_aux_bus(self, gen2_controller):
+    for _ in range(200):  # ramp at 45/frame toward 0.5 * 8000
+      CC, cc_sp, cs = self._cc(torque=0.5)
+      _, sends = gen2_controller.update(CC, cc_sp, cs, 0)
+    eps = next(d for a, d, b in sends if a == 0x249 and b == 1)
+    vl = self._decode("mazda_2019", "EPS_LKAS", 0x249, eps, 1)
+    assert vl["LKAS_REQUEST"] == pytest.approx(0.5 * gen2_controller.params.STEER_MAX, abs=gen2_controller.params.STEER_DELTA_UP + 1)
+    assert vl["STEER_FEEL"] == 10000
+    # the stock CAM_LKAS path and the TI1 CAM_LKAS2 stay silent on GEN2
+    assert not [s for s in sends if s[0] == 0x243]
+    assert not [s for s in sends if s[0] == 0x249 and s[2] != 1]
+
+  def test_gen2_acc_echo_at_50hz(self, gen2_controller):
+    accel = 1.0
+    acc_frames = 0
+    even_sends = []
+    for _ in range(100):
+      CC, cc_sp, cs = self._cc(torque=0.1, accel=accel)
+      _, sends = gen2_controller.update(CC, cc_sp, cs, 0)
+      acc_frames += sum(1 for a, d, b in sends if a == 0x220 and b == 2)
+      if any(a == 0x220 for a, d, b in sends):
+        even_sends = sends
+    assert acc_frames == 50  # 50 Hz
+    vl = self._decode("mazda_2019", "ACC", 0x220, next(d for a, d, b in even_sends if a == 0x220), 2)
+    assert vl["ACCEL_CMD"] == pytest.approx(accel * 200 + 2000, abs=1)
+    assert gen2_controller.accel_last == pytest.approx(accel, abs=0.01)
+
+  def test_gen2_hold_at_standstill(self, gen2_controller):
+    # stopped, not resuming: after the delay the electric brake hold engages
+    even_sends = []
+    for _ in range(60):
+      CC, cc_sp, cs = self._cc(torque=0.0, accel=0.0, standstill=True)
+      _, sends = gen2_controller.update(CC, cc_sp, cs, 0)
+      if any(a == 0x220 for a, d, b in sends):
+        even_sends = sends
+    vl = self._decode("mazda_2019", "ACC", 0x220, next(d for a, d, b in even_sends if a == 0x220), 2)
+    assert vl["HOLD"] == 1 and vl["RESUME"] == 0
