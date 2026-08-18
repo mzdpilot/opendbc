@@ -21,6 +21,16 @@
 #define MAZDA_PEDALS        0x165U
 #define MAZDA_TI_LKAS       0x249U
 #define MAZDA_TI_STEER_TORQUE 0x24AU
+/************* GEN2 (2019+, TI2) msgs *************/
+#define MAZDA_2019_BRAKE          0x43FU  // main bus
+#define MAZDA_2019_CRUISE         0x44AU  // main bus (GEN3: aux bus)
+#define MAZDA_2019_STEER_TORQUE   0x24BU  // aux bus, TI2 feedback
+#define MAZDA_2019_ACC            0x220U  // cam bus (DBC: ACC)
+#define MAZDA_2019_GAS            0x202U  // cam bus (DBC: ENGINE_DATA)
+#define MAZDA_2019_SPEED          0x217U  // cam bus (DBC: SPEED)
+/************* GEN3 msgs *************/
+#define MAZDA_2023_SPEED          0x215U  // cam bus (DBC: WHEEL_SPEEDS)
+#define MAZDA_2023_BRAKE          0x9FU   // main bus (DBC: BRAKE_PEDAL)
 
 // CAN bus numbers
 #define MAZDA_MAIN 0
@@ -28,10 +38,15 @@
 #define MAZDA_CAM  2
 
 #define MAZDA_PARAM_LONGITUDINAL 1U
+#define MAZDA_PARAM_GEN2 2U
+#define MAZDA_PARAM_GEN3 4U
 #define MAZDA_PARAM_TORQUE_INTERCEPTOR 8U
+#define MAZDA_PARAM_GEN1 16U
 
 static bool mazda_longitudinal = false;
 static bool mazda_torque_interceptor = false;
+static bool mazda_gen2 = false;
+static bool mazda_gen3 = false;
 
 // With longitudinal control the stock radar is silenced and openpilot replays its frames,
 // so allowed tx patterns are pinned to byte-exact stock captures wherever possible.
@@ -140,6 +155,27 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
       }
       brake_pressed = brake;
     }
+
+    if (mazda_gen2 && (msg->addr == MAZDA_2019_BRAKE)) {
+      brake_pressed = (msg->data[5] & 0x4U);
+    }
+
+    if (mazda_gen2 && (msg->addr == MAZDA_2019_CRUISE)) {
+      acc_main_on = true;
+      bool cruise_engaged = msg->data[0] & 0x20U;
+      bool pre_enable = msg->data[0] & 0x40U;
+      pcm_cruise_check(cruise_engaged || pre_enable);
+    }
+
+    if (mazda_gen3 && (msg->addr == MAZDA_2023_BRAKE)) {
+      brake_pressed = (msg->data[7] & 0x8U);
+    }
+
+    if (mazda_gen3 && (msg->addr == MAZDA_2023_SPEED)) {
+      // front-left wheel speed, offset by 10000
+      int speed = ((msg->data[0] << 8) | msg->data[1]) - 10000;
+      vehicle_moving = speed != 0;
+    }
   }
 
   // With the torque interceptor inline on the sensor line, the driver torque the EPS
@@ -149,6 +185,33 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     if (mazda_torque_interceptor && (msg->addr == MAZDA_TI_STEER_TORQUE)) {
       int torque_driver_new = msg->data[0] - 127U;
       update_sample(&torque_driver, torque_driver_new);
+    }
+
+    // TI2 reports driver torque in 16-bit sensor units
+    if ((mazda_gen2 || mazda_gen3) && (msg->addr == MAZDA_2019_STEER_TORQUE)) {
+      update_sample(&torque_driver, (int16_t)(msg->data[0] << 8 | msg->data[1]));
+    }
+
+    if (mazda_gen3 && (msg->addr == MAZDA_2019_CRUISE)) {
+      uint8_t state = msg->data[0] & 0x70U;
+      bool cruise_engaged = (0x30U == state);
+      bool cruise_override = (0x40U == state);
+      acc_main_on = true;
+      pcm_cruise_check(cruise_engaged || cruise_override);
+    }
+  }
+
+  if ((int)msg->bus == MAZDA_CAM) {
+    if (mazda_gen2 || mazda_gen3) {
+      if (msg->addr == MAZDA_2019_GAS) {
+        gas_pressed = (msg->data[4] || ((msg->data[5] & 0xC0U)));
+      }
+    }
+
+    if (mazda_gen2 && (msg->addr == MAZDA_2019_SPEED)) {
+      // sample speed: scale by 0.01 to get kph
+      int speed = (msg->data[4] << 8) | msg->data[5];
+      vehicle_moving = (speed > 10);  // moving when speed > 0.1 kph
     }
   }
 }
@@ -169,6 +232,17 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     .type = TorqueDriverLimited,
   };
 
+  // TI2 commands on EPS_LKAS, 16-bit signed sensor units
+  const TorqueSteeringLimits MAZDA_2019_STEERING_LIMITS = {
+    .max_torque = 8000,
+    .max_rate_up = 45,
+    .max_rate_down = 80,
+    .max_rt_delta = 1688,  // (45 * 100 Hz * 250000 / 1000000) * 1.5
+    .driver_torque_multiplier = 1,
+    .driver_torque_allowance = 1400,
+    .type = TorqueDriverLimited,
+  };
+
   // CRZ_INFO.ACCEL_CMD is raw units of 0.001 m/s2 (offset removed below), so this is the
   // ISO window: 2.0 / -3.5 m/s2. Stock MRCC itself commands down to raw -3891 in lead stops.
   const LongitudinalLimits MAZDA_LONG_LIMITS = {
@@ -186,6 +260,14 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     int desired_torque = (((msg->data[0] & 0x0FU) << 8) | msg->data[1]) - 2048U;
 
     if (steer_torque_cmd_checks(desired_torque, -1, MAZDA_STEERING_LIMITS)) {
+      tx = false;
+    }
+  }
+
+  // TI2 steering command, 16-bit signed on the aux bus
+  if ((mazda_gen2 || mazda_gen3) && (msg->bus == (unsigned char)MAZDA_AUX) && (msg->addr == MAZDA_TI_LKAS)) {
+    int desired_torque = (int16_t)((msg->data[0] << 8) | msg->data[1]);
+    if (steer_torque_cmd_checks(desired_torque, -1, MAZDA_2019_STEERING_LIMITS)) {
       tx = false;
     }
   }
@@ -349,9 +431,42 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_TI_STEER_TORQUE, MAZDA_AUX, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  // TI2: wheels/gas/speed through the camera-side bus, cruise and brake on main, torque on aux
+  static RxCheck mazda_2019_rx_checks[] = {
+    {.msg = {{MAZDA_2019_BRAKE,        0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_GAS,          MAZDA_CAM, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_CRUISE,       0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_SPEED,        MAZDA_CAM, 8, 30U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_STEER_TORQUE, MAZDA_AUX, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
+  static RxCheck mazda_2023_rx_checks[] = {
+    {.msg = {{MAZDA_2023_BRAKE,        0, 8, 5U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_GAS,          MAZDA_CAM, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_CRUISE,       MAZDA_AUX, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2023_SPEED,        MAZDA_CAM, 8, 30U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_2019_STEER_TORQUE, MAZDA_AUX, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
+  static const CanMsg MAZDA_2019_TX_MSGS[] = {
+    {MAZDA_TI_LKAS, MAZDA_AUX, 8, .check_relay = false},
+    {MAZDA_2019_ACC, MAZDA_CAM, 8, .check_relay = false},
+  };
+
   mazda_longitudinal = GET_FLAG(param, MAZDA_PARAM_LONGITUDINAL);
   mazda_torque_interceptor = GET_FLAG(param, MAZDA_PARAM_TORQUE_INTERCEPTOR);
+  mazda_gen2 = GET_FLAG(param, MAZDA_PARAM_GEN2);
+  mazda_gen3 = GET_FLAG(param, MAZDA_PARAM_GEN3);
   acc_main_on = false;
+
+  // The TI2 generations own the bus layout entirely: steering to the device on aux,
+  // ACC to the camera-side bus. They do not combine with the GEN1 modes.
+  if (mazda_gen2) {
+    return BUILD_SAFETY_CFG(mazda_2019_rx_checks, MAZDA_2019_TX_MSGS);
+  }
+  if (mazda_gen3) {
+    return BUILD_SAFETY_CFG(mazda_2023_rx_checks, MAZDA_2019_TX_MSGS);
+  }
 
   safety_config ret = BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
   if (mazda_longitudinal && mazda_torque_interceptor) {

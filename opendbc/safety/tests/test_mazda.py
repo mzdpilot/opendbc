@@ -254,6 +254,85 @@ class TestMazdaLongitudinalTISafety(TestMazdaLongitudinalSafety):
     return self.packer.make_can_msg_safety("TI_FEEDBACK", 1, values)
 
 
+class TestMazdaGen2Safety(common.DriverTorqueSteeringSafetyTest):
+  """TI2 generations: EPS_LKAS to the device on aux, ACC on the camera-side bus."""
+
+  TX_MSGS = [[0x249, 1], [0x220, 2]]
+  STANDSTILL_THRESHOLD = .1
+  # the mazda fwd hook blocks 0x249 on every bus
+  FWD_BLACKLISTED_ADDRS = {0: [0x249], 2: [0x249]}
+
+  MAX_RATE_UP = 45
+  MAX_RATE_DOWN = 80
+  MAX_TORQUE_LOOKUP = [0], [8000]
+
+  MAX_RT_DELTA = 1688
+
+  DRIVER_TORQUE_ALLOWANCE = 1400
+  DRIVER_TORQUE_FACTOR = 1
+
+  NO_STEER_REQ_BIT = True
+
+  def setUp(self):
+    self.packer = CANPackerSafety("mazda_2019")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.GEN2)
+    self.safety.init_tests()
+
+  def _torque_meas_msg(self, torque):
+    dat = (int(torque) & 0xFFFF).to_bytes(2, 'big') + b"\x00" * 6
+    return make_msg(1, 0x24B, 8, dat)
+
+  def _torque_driver_msg(self, torque):
+    dat = (int(torque) & 0xFFFF).to_bytes(2, 'big') + b"\x00" * 6
+    return make_msg(1, 0x24B, 8, dat)
+
+  def _torque_cmd_msg(self, torque, steer_req=1):
+    dat = (int(torque) & 0xFFFF).to_bytes(2, 'big') + b"\x00" * 6
+    return make_msg(1, 0x249, 8, dat)
+
+  def _speed_msg(self, speed):
+    # the hook reads raw bytes 4-5 (0.01 kph units); the DBC signal sits elsewhere
+    dat = b"\x00" * 4 + int(max(speed, 0) * 100).to_bytes(2, 'big') + b"\x00" * 2
+    return make_msg(2, 0x217, 8, dat)
+
+  def _user_brake_msg(self, brake):
+    values = {"BRAKE_PEDAL_PRESSED": brake}
+    return self.packer.make_can_msg_safety("BRAKE_PEDAL_SLOW", 0, values)
+
+  def _user_gas_msg(self, gas):
+    values = {"PEDAL_GAS": gas}
+    return self.packer.make_can_msg_safety("ENGINE_DATA", 2, values)
+
+  def _pcm_status_msg(self, enable):
+    # engaged bit is byte0 bit 5 (0x20)
+    dat = bytes([0x20 if enable else 0x00]) + b"\x00" * 7
+    return make_msg(0, 0x44A, 8, dat)
+
+
+class TestMazdaGen3Safety(TestMazdaGen2Safety):
+
+  def setUp(self):
+    self.packer = CANPackerSafety("mazda_2023")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.GEN3)
+    self.safety.init_tests()
+
+  def _speed_msg(self, speed):
+    # front-left wheel speed, offset by 10000, raw bytes 0-1
+    dat = (10000 + int(max(speed, 0) * 100)).to_bytes(2, 'big') + b"\x00" * 6
+    return make_msg(2, 0x215, 8, dat)
+
+  def _user_brake_msg(self, brake):
+    values = {"BRAKE_PRESSED": brake}
+    return self.packer.make_can_msg_safety("BRAKE_PEDAL", 0, values)
+
+  def _pcm_status_msg(self, enable):
+    # state nibble byte0 bits 4-6: 0x30 engaged, 0x40 override
+    dat = bytes([0x30 if enable else 0x10]) + b"\x00" * 7
+    return make_msg(1, 0x44A, 8, dat)
+
+
 class TestMazdaIgnition(unittest.TestCase):
   TX_MSGS: list = []
 
