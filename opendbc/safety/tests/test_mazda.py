@@ -215,6 +215,45 @@ class TestMazdaLongitudinalSafety(TestMazdaSafety, common.LongitudinalAccelSafet
       self.assertTrue(self._tx(self._crz_ctrl_cmd_msg(True, bus)))
 
 
+class TestMazdaTISafety(TestMazdaSafety):
+
+  TX_MSGS = [[0x243, 0], [0x249, 1], [0x09d, 0], [0x440, 0]]
+
+  def setUp(self):
+    self.packer = CANPackerSafety("mazda_2017")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.TORQUE_INTERCEPTOR)
+    self.safety.init_tests()
+
+  def _torque_driver_msg(self, torque):
+    # with the TI installed, driver torque comes from the device on the aux bus
+    values = {"TI_TORQUE_SENSOR": torque}
+    return self.packer.make_can_msg_safety("TI_FEEDBACK", 1, values)
+
+  def test_ti_frame_allowed_without_controls(self):
+    # the TI command stream must keep flowing; the device gates actuation itself and
+    # ramps down if its command source goes quiet
+    self.safety.set_controls_allowed(False)
+    values = {"LKAS_REQUEST": 0, "CHKSUM": 0, "KEY": 3294744160}
+    self.assertTrue(self._tx(self.packer.make_can_msg_safety("CAM_LKAS2", 1, values)))
+
+
+class TestMazdaLongitudinalTISafety(TestMazdaLongitudinalSafety):
+
+  TX_MSGS = TestMazdaLongitudinalSafety.TX_MSGS + [[0x249, 1]]
+
+  def setUp(self):
+    self.packer = CANPackerSafety("mazda_2017")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda,
+                                 MazdaSafetyFlags.LONG | MazdaSafetyFlags.TORQUE_INTERCEPTOR)
+    self.safety.init_tests()
+
+  def _torque_driver_msg(self, torque):
+    values = {"TI_TORQUE_SENSOR": torque}
+    return self.packer.make_can_msg_safety("TI_FEEDBACK", 1, values)
+
+
 class TestMazdaIgnition(unittest.TestCase):
   TX_MSGS: list = []
 
