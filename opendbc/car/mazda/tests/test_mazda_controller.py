@@ -13,7 +13,7 @@ from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.longitudinal import LEAD_DEBOUNCE_FRAMES, RESUME_UNLATCH_FRAMES, StandstillHold
 from opendbc.car.mazda.interface import CarInterface
-from opendbc.car.mazda.values import CAR, CarControllerParams
+from opendbc.car.mazda.values import CAR, CarControllerParams, MazdaSafetyFlags
 
 
 class TestCarControllerParams:
@@ -22,6 +22,7 @@ class TestCarControllerParams:
   def cx5_2022_params(self):
     class FakeCP:
       carFingerprint = CAR.MAZDA_CX5_2022
+      flags = 0
       minSteerSpeed = 0.0   # steer_to_zero -> CX-5 2022+ EPS present
     return CarControllerParams(FakeCP())
 
@@ -30,6 +31,7 @@ class TestCarControllerParams:
     # A CX-5 2022+ EPS swapped into (or shared by) another Mazda: different model, same EPS.
     class FakeCP:
       carFingerprint = CAR.MAZDA_CX9_2021
+      flags = 0
       minSteerSpeed = 0.0
     return CarControllerParams(FakeCP())
 
@@ -37,6 +39,7 @@ class TestCarControllerParams:
   def pre_2022_params(self):
     class FakeCP:
       carFingerprint = CAR.MAZDA_CX5
+      flags = 0
       minSteerSpeed = 12.5   # no CX-5 EPS -> low-speed lockout, minSteerSpeed > 0
     return CarControllerParams(FakeCP())
 
@@ -701,3 +704,100 @@ class TestRadarSessionSequencing:
     # and settles back to silenced once quiet again
     sends = self._step(cc, stock_radar_alive=False, fsc_settled=True)
     assert SESSION_PROG_DAT not in self._uds(sends)
+
+
+class TestTorqueInterceptor:
+  """The TI command stream runs beside the stock CAM_LKAS path, on the TI's own scale."""
+
+  @pytest.fixture
+  def ti_controller(self):
+    CP = CarInterface.get_params(CAR.MAZDA_CX5, {0: {}, 1: {}, 2: {}}, [], alpha_long=False,
+                                 is_release=False, docs=False)
+    # exactly what the fingerprint-time hook sets when the toggle is on
+    CP.flags |= MazdaSafetyFlags.TORQUE_INTERCEPTOR.value
+    CP.minSteerSpeed = 0.0
+    CP_SP = CarInterface.get_params_sp(CP, CAR.MAZDA_CX5, {0: {}, 1: {}, 2: {}}, [], False, False, False)
+    return CarController({Bus.pt: "mazda_2017"}, CP, CP_SP)
+
+  @staticmethod
+  def _lateral_cc(torque=0.5, ti_allowed=True):
+    CC = structs.CarControl.new_message()
+    CC.enabled = True
+    CC.latActive = True
+    CC.longActive = False
+    CC.actuators.torque = torque
+    CC.cruiseControl.cancel = False
+    CC.cruiseControl.resume = False
+    CC.hudControl.visualAlert = 0
+    CC = CC.as_reader()
+    icbm_state = structs.IntelligentCruiseButtonManagement.SendButtonState.none
+    cc_sp = SimpleNamespace(intelligentCruiseButtonManagement=SimpleNamespace(sendButton=icbm_state),
+                            stockEcuHandBack=False, leadOne=SimpleNamespace(dRel=12.0, vRel=0.0))
+    cs = SimpleNamespace(
+      out=SimpleNamespace(vEgoRaw=20.0, steeringTorque=0.0, standstill=False, gasPressed=False,
+                          brakePressed=False, cruiseState=SimpleNamespace(available=True, enabled=True)),
+      cam_lkas={"BIT_1": 0, "ERR_BIT_1": 0, "ERR_BIT_2": 0},
+      cam_laneinfo={s: 0 for s in ("LINE_VISIBLE", "LINE_NOT_VISIBLE", "LANE_LINES", "BIT1",
+                                   "BIT2", "BIT3", "NO_ERR_BIT", "S1", "S1_HBEAM")},
+      lkas_allowed_speed=True, ti_lkas_allowed=ti_allowed,
+      crz_btns_counter=0, cancel_button=0, resume_button=0,
+      distance_button=0, accel_button=0, decel_button=0, main_button=0,
+      brake_hold=False, stock_radar_alive=False, fsc_settled=True,
+    )
+    return CC, cc_sp, cs
+
+  @staticmethod
+  def _ti_decode(dat):
+    cp = CANParser("mazda_2017", [("CAM_LKAS2", float("nan"))], 1)
+    cp.update([(0, [(0x249, dat, 1)])])
+    return cp.vl["CAM_LKAS2"]
+
+  def test_ti_frame_bytes(self):
+    packer = CANPacker("mazda_2017")
+    addr, dat, bus = mazdacan.create_ti_steering_control(packer, 300)
+    assert addr == 0x249 and bus == 1
+    vl = self._ti_decode(dat)
+    assert vl["LKAS_REQUEST"] == 300
+    assert vl["CHKSUM"] == 300
+    assert vl["KEY"] == 3294744160
+
+  def test_ti_stream_flows_at_zero_when_not_allowed(self, ti_controller):
+    CC, cc_sp, cs = self._lateral_cc(torque=0.5, ti_allowed=False)
+    _, sends = ti_controller.update(CC, cc_sp, cs, 0)
+    ti = [d for a, d, b in sends if a == 0x249 and b == 1]
+    assert len(ti) == 1
+    assert self._ti_decode(ti[0])["LKAS_REQUEST"] == 0
+
+  def test_ti_ramps_on_its_own_scale(self, ti_controller):
+    # full torque: the TI path must approach TI_STEER_MAX at the TI rate (6/frame),
+    # not the stock scale, and never exceed it
+    for _ in range(100):
+      CC, cc_sp, cs = self._lateral_cc(torque=1.0)
+      _, sends = ti_controller.update(CC, cc_sp, cs, 0)
+    ti = next(d for a, d, b in sends if a == 0x249 and b == 1)
+    vl = self._ti_decode(ti)
+    assert vl["LKAS_REQUEST"] == CarControllerParams.TI_STEER_MAX
+    assert ti_controller.ti_apply_torque_last == CarControllerParams.TI_STEER_MAX
+
+    # from zero, the first frame is rate-limited to TI_STEER_DELTA_UP
+    ti_controller.ti_apply_torque_last = 0
+    CC, cc_sp, cs = self._lateral_cc(torque=1.0)
+    _, sends = ti_controller.update(CC, cc_sp, cs, 0)
+    ti = next(d for a, d, b in sends if a == 0x249 and b == 1)
+    assert self._ti_decode(ti)["LKAS_REQUEST"] == CarControllerParams.TI_STEER_DELTA_UP
+
+  def test_stock_path_stays_on_the_stock_scale(self, ti_controller):
+    # with TI forcing minSteerSpeed to 0, the stock-path tune must stay on the car's own
+    # branch (800), not the CX-5 2022+ EPS tune
+    assert ti_controller.params.STEER_MAX == 800
+    assert not hasattr(ti_controller.params, "STEER_MAX_LOOKUP")
+
+  def test_ti_limiter_clips_to_the_device_scale(self):
+    from opendbc.car.lateral import apply_ti_steer_torque_limits
+    assert apply_ti_steer_torque_limits(9999, 0, 0., CarControllerParams) == \
+      CarControllerParams.TI_STEER_DELTA_UP  # first frame is also rate-limited
+    assert apply_ti_steer_torque_limits(0, 600, 0., CarControllerParams) == 600 - CarControllerParams.TI_STEER_DELTA_DOWN
+    # driver fighting it: 20 driver torque x multiplier 40 pulls the ceiling to 400,
+    # and the rate limiter steps down from 600 by DELTA_DOWN
+    assert apply_ti_steer_torque_limits(600, 600, -20., CarControllerParams) == \
+      600 - CarControllerParams.TI_STEER_DELTA_DOWN

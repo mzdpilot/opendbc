@@ -17,6 +17,16 @@ class CarControllerParams:
   STEER_DRIVER_FACTOR = 1         # from dbc
   STEER_STEP = 1  # 100 Hz
 
+  # Torque interceptor command limits, on the TI device's own 600-count scale.
+  # The device enforces its absolute, rate, and driver-torque limits redundantly
+  # in hardware; these shape the command before it leaves openpilot.
+  TI_STEER_MAX = 600
+  TI_STEER_DELTA_UP = 6
+  TI_STEER_DELTA_DOWN = 15
+  TI_STEER_DRIVER_ALLOWANCE = 15
+  TI_STEER_DRIVER_FACTOR = 1
+  TI_STEER_DRIVER_MULTIPLIER = 40
+
   ACCEL_MAX = 2.0   # m/s2
   ACCEL_MIN = -3.5  # m/s2
 
@@ -61,7 +71,9 @@ class CarControllerParams:
     # Gate the higher-authority steering tune on the CX-5 2022+ EPS, not the car model, so the
     # CX-9 that shares this EPS and CX-5-EPS swaps keep it. steer_to_zero sets minSteerSpeed == 0
     # (interface.py / STEER_TO_ZERO_EPS_FW) — the same EPS-present proxy carstate.py gates on.
-    if CP.minSteerSpeed == 0:
+    # The torque interceptor also forces minSteerSpeed to 0 without changing the EPS, so the
+    # stock-path tune stays on the car's own branch there.
+    if CP.minSteerSpeed == 0 and not CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
       self.STEER_MAX = 1200        # theoretical max_steer 2047; EPS clips above ceiling per speed
       # 1200 below 32 mph for full low-speed authority and feedforward overshoot.
       # 800 above for smoother highway steering with 22% PID headroom above EPS ceiling (620).
@@ -101,6 +113,14 @@ class MazdaFlags(IntFlag):
 
 class MazdaSafetyFlags(IntFlag):
   LONG = 1
+  TORQUE_INTERCEPTOR = 8
+
+
+class TI_STATE:
+  DISCOVER = 0
+  OFF = 1
+  DRIVER_OVER = 2
+  RUN = 3
 
 
 @dataclass
@@ -138,6 +158,8 @@ class CAR(Platforms):
 
 class LKAS_LIMITS:
   STEER_THRESHOLD = 15
+  # the TI's torque sensor reads the driver directly; it needs a tighter press threshold
+  TI_STEER_THRESHOLD = 6
   DISABLE_SPEED = 45    # kph
   ENABLE_SPEED = 52     # kph
 

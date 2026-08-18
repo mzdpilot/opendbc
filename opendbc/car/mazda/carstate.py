@@ -2,7 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams
+from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaSafetyFlags, TI_STATE
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -24,6 +24,14 @@ class CarState(CarStateBase, CarStateExt):
     self.crz_btns_counter = 0
     self.acc_active_last = False
     self.lkas_allowed_speed = False
+
+    # torque interceptor state, from TI_FEEDBACK on the aux bus
+    self.ti_ramp_down = False
+    self.ti_version = 1
+    self.ti_state = TI_STATE.RUN
+    self.ti_violation = 0
+    self.ti_error = 0
+    self.ti_lkas_allowed = False
 
     self.distance_button = 0
     self.accel_button = 0
@@ -54,6 +62,7 @@ class CarState(CarStateBase, CarStateExt):
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
+    cp_body = can_parsers.get(Bus.body)
 
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
@@ -80,8 +89,23 @@ class CarState(CarStateBase, CarStateExt):
                                                                       cp.vl["BLINK_INFO"]["RIGHT_BLINK"] == 1)
 
     ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
-    ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
+    if self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+      # The TI sits inline on the torque sensor line, so the EPS's 0x240 copy is the
+      # TI-modified value. The device's own sensor report is the authoritative driver
+      # torque; its state machine gates whether we may command it at all.
+      ti = cp_body.vl["TI_FEEDBACK"]
+      ret.steeringTorque = ti["TI_TORQUE_SENSOR"]
+      self.ti_version = ti["VERSION_NUMBER"]
+      self.ti_state = ti["STATE"]
+      self.ti_violation = ti["VIOL"]
+      self.ti_error = ti["ERROR"]
+      if self.ti_version > 1:
+        self.ti_ramp_down = ti["RAMP_DOWN"] == 1
+      self.ti_lkas_allowed = not self.ti_ramp_down and self.ti_state == TI_STATE.RUN
+      ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.TI_STEER_THRESHOLD, 5)
+    else:
+      ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
+      ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
 
     ret.steeringTorqueEps = cp.vl["STEER_TORQUE"]["STEER_TORQUE_MOTOR"]
     ret.steeringRateDeg = cp.vl["STEER_RATE"]["STEER_ANGLE_RATE"]
@@ -199,6 +223,10 @@ class CarState(CarStateBase, CarStateExt):
     # and lose it again, i.e, after initial lkas activation
     if self.CP.minSteerSpeed > 0:
       ret.steerFaultTemporary = self.lkas_allowed_speed and lkas_blocked
+    elif self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+      # with the TI driving the EPS, the camera's block bit only matters when the
+      # device itself is not allowing commands
+      ret.steerFaultTemporary = lkas_blocked and not self.ti_lkas_allowed
     else:
       # CX-5 2022: EPS accepts steering at all speeds regardless of LKAS_BLOCK.
       # Verified across 5.5M frames: LKAS_BLOCK never indicates a real steering failure.
@@ -211,7 +239,10 @@ class CarState(CarStateBase, CarStateExt):
     # camera signals
     self.cam_lkas = cp_cam.vl["CAM_LKAS"]
     self.cam_laneinfo = cp_cam.vl["CAM_LANEINFO"]
-    ret.steerFaultPermanent = cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1
+    # with the TI installed the camera LKAS chain is not the actuation path, so its
+    # fault bit is noise
+    ret.steerFaultPermanent = cp_cam.vl["CAM_LKAS"]["ERR_BIT_1"] == 1 and \
+      not self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR
 
     # cruise control button events: distance, inc, dec, resume, cancel, and main
     prev_distance_button = self.distance_button
@@ -257,7 +288,13 @@ class CarState(CarStateBase, CarStateExt):
       ("CAM_LANEINFO", 0),
       ("CAM_TRAFFIC_SIGNS", 0),
     ]
+    body_messages = []
+    if CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+      # TI device feedback on the aux bus; its liveness is enforced by the panda
+      # rx checks, not here
+      body_messages.append(("TI_FEEDBACK", 0))
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, 2),
+      Bus.body: CANParser(DBC[CP.carFingerprint][Bus.pt], body_messages, 1),
     }

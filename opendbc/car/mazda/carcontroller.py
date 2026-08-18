@@ -2,12 +2,12 @@ import numpy as np
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, make_tester_present_msg, rate_limit, structs, uds
-from opendbc.car.lateral import apply_driver_steer_torque_limits
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_ti_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.longitudinal import (RADAR_ADDR, RadarSessionManager, RadarSessionState, StandstillHold,
                                             create_radar_session_msg)
-from opendbc.car.mazda.values import CarControllerParams, Buttons
+from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaSafetyFlags
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
 
@@ -25,6 +25,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
     self.params = CarControllerParams(CP)
     self.apply_torque_last = 0
+    self.ti_apply_torque_last = 0
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.brake_counter = 0
     self.stop_and_go = StandstillHold()
@@ -37,6 +38,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     can_sends = []
 
     apply_torque = 0
+    ti_apply_torque = 0
 
     # Speed-dependent STEER_MAX (CX-5 2022: 1200 below 32 mph, 800 above)
     if hasattr(self.params, 'STEER_MAX_LOOKUP'):
@@ -50,6 +52,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       new_torque = int(round(CC.actuators.torque * steer_max))
       apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last,
                                                       CS.out.steeringTorque, self.params, steer_max)
+      if (self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR) and CS.ti_lkas_allowed:
+        # second torque stream on the TI's own scale, with its own rate state
+        ti_new_torque = int(round(CC.actuators.torque * CarControllerParams.TI_STEER_MAX))
+        ti_apply_torque = apply_ti_steer_torque_limits(ti_new_torque, self.ti_apply_torque_last,
+                                                       CS.out.steeringTorque, self.params)
 
     if CC.cruiseControl.cancel:
       # If brake is pressed, let us wait >70ms before trying to disable crz to avoid
@@ -67,6 +74,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
 
     self.apply_torque_last = apply_torque
+    self.ti_apply_torque_last = ti_apply_torque
 
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self.update_longitudinal(CC, CC_SP, CS))
@@ -82,6 +90,10 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # send steering command
     can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
                                                       self.frame, apply_torque, CS.cam_lkas))
+    # the TI stream keeps flowing at zero torque when not allowed, so the device
+    # always sees a live command source
+    if self.CP.flags & MazdaSafetyFlags.TORQUE_INTERCEPTOR:
+      can_sends.append(mazdacan.create_ti_steering_control(self.packer, ti_apply_torque))
 
     # Intelligent Cruise Button Management
     # Suppress ICBM CRZ_BTNS spam while cancel/resume are in flight or while the driver is

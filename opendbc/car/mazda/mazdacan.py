@@ -164,6 +164,17 @@ def create_steering_control(packer, CP, frame, apply_torque, lkas):
   return packer.make_can_msg("CAM_LKAS", 0, values)
 
 
+def create_ti_steering_control(packer, ti_apply_torque):
+  # The TI device authenticates the frame with KEY and takes the torque value as its
+  # own checksum; the DBC offsets apply the +2048 bias to both fields
+  values = {
+    "LKAS_REQUEST": ti_apply_torque,
+    "CHKSUM": ti_apply_torque,
+    "KEY": 3294744160,
+  }
+  return packer.make_can_msg("CAM_LKAS2", 1, values)
+
+
 def create_alert_command(packer, cam_msg: dict, ldw: bool, steer_required: bool):
   values = {s: cam_msg[s] for s in [
     "LINE_VISIBLE",
